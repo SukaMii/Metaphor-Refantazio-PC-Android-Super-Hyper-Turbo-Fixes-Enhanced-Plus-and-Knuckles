@@ -40,7 +40,6 @@ static uint8_t* map_image(const char* path)
 }
 
 /* shadowcull.c's run-time dependencies, unused by resolve + self-test */
-uint64_t qpc_now(void) { return 0; }
 void* gpuprobe_thread_ctx(int* shadow_pass) { (void)shadow_pass; return NULL; }
 int gpuprobe_query_begin(void* ctx) { (void)ctx; return -1; }
 void gpuprobe_query_end(void* ctx, int slot) { (void)ctx, (void)slot; }
@@ -114,6 +113,18 @@ int main(int argc, char** argv)
         printf("  %-34s pool0=%u pool1=%u (expected 5/5)\n", "job worker immediates", t.job_init[7], t.job_init[22]);
         pass &= t.job_init[7] == 5 && t.job_init[22] == 5;
     }
+
+    printf("\nJob queue sites:\n");
+    JobSites j;
+    pass &= jobqueue_find(base, &j);
+    pass &= check("worker loop: take a job", j.take_call, base, X(0x10ca3e2));
+    pass &= check("worker loop: job done", j.done_call, base, X(0x10ca401));
+    pass &= check("worker loop: done after a throw", j.done_call2, base, X(0x10ca413));
+    pass &= check("wait for an empty queue", j.flush, base, X(0x10ca440));
+    pass &= check("put me back", j.requeue, base, X(0x10ca2c0));
+    printf("  %-34s %d jobs%s\n", "that can put themselves back", j.callers,
+           g_code == BUILD_APR2025 && j.callers != 41 ? " (41 expected)" : "");
+    pass &= g_code != BUILD_APR2025 || j.callers == 41;
 
     printf("\nShadow culling sites:\n");
     ShadowSites s;

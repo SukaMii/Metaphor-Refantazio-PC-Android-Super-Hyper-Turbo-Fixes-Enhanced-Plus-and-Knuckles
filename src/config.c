@@ -120,6 +120,10 @@ void config_defaults(Config* c)
     c->ab_switch_sec = 60;
     c->fast_sem = 1; /* tablet J1: +2 FPS cold, +1 throttled, -8% energy per frame */
     c->sem_spin = -1; /* auto: 256 polls with 4+ cores, else 32 */
+    c->sleep_blocked = 1; /* tablet Q56: game CPU -3.5% in the street, -8.7% in a quiet place */
+    c->sleep_blocked_wake = 0;
+    c->job_profile = 0;
+    c->job_profile_sec = 0;
     c->gpu_probe = 0;
     c->shadow_cull = 1; /* PC-verified: 0 samples from any skipped draw */
     c->shadow_margin_pct = 1;
@@ -212,6 +216,7 @@ static void config_profile_pc(Config* c)
     c->main_priority = 99;
     c->worker_priority = 99;
     c->fast_sem = 0;
+    c->sleep_blocked = 0;
     c->cs_spin_count = -1;
     c->allowed_cores = 0;
     c->main_cores = 0;
@@ -241,6 +246,7 @@ void config_neutral(Config* c)
     c->job_pool1 = 0;
     c->limiter_fps = 0;
     c->fast_sem = 0;
+    c->sleep_blocked = 0;
     c->shadow_cull = 0; /* Verify stays: it measures without changing what is drawn */
     c->q_char_lod = 0;
     c->q_alod = 0;
@@ -453,6 +459,7 @@ void config_load(Config* c, const char* ini)
     c->limiter_margin_us = ini_int(ini, "FrameLimiter", "SpinMarginUs", c->limiter_margin_us);
     c->sampler_hz = ini_int(ini, "Sampler", "Hz", c->sampler_hz);
     c->sampler_threads = ini_int(ini, "Sampler", "Threads", c->sampler_threads);
+    c->sampler_sec = ini_int(ini, "Sampler", "Seconds", c->sampler_sec);
     c->fast_sem = ini_int(ini, "JobSync", "FastSemaphore", c->fast_sem);
     {
         char probe[16];
@@ -460,6 +467,11 @@ void config_load(Config* c, const char* ini)
         if (probe[0] && _stricmp(probe, "auto") != 0)
             c->sem_spin = (int)strtol(probe, NULL, 0);
     }
+    c->sleep_blocked = ini_int(ini, "JobSync", "SleepBlockedJobs", c->sleep_blocked) ? 1 : 0;
+    c->sleep_blocked_wake = ini_int(ini, "JobSync", "SleepBlockedWake", c->sleep_blocked_wake);
+    if (c->sleep_blocked_wake < 0 || c->sleep_blocked_wake > 2) c->sleep_blocked_wake = 0;
+    c->job_profile = ini_int(ini, "Profiler", "Jobs", c->job_profile);
+    c->job_profile_sec = ini_int(ini, "Profiler", "JobsSeconds", c->job_profile_sec);
     if (c->sem_spin < -1) c->sem_spin = -1;
     if (c->sem_spin > 10000) c->sem_spin = 10000;
     c->gpu_probe = ini_int(ini, "GpuProbe", "Enabled", c->gpu_probe);
@@ -738,6 +750,7 @@ void config_load(Config* c, const char* ini)
     c->ab_enabled = ini_int(ini, "ABTest", "Enabled", c->ab_enabled);
     c->ab_switch_sec = ini_int(ini, "ABTest", "SwitchSec", c->ab_switch_sec);
     c->ab_start_after_sec = ini_int(ini, "ABTest", "StartAfterSec", c->ab_start_after_sec);
+    c->ab_wait_for_play = ini_int(ini, "ABTest", "WaitForPlay", c->ab_wait_for_play) ? 1 : 0;
     {
         char cmp[32];
         GetPrivateProfileStringA("ABTest", "Compare", "all", cmp, sizeof(cmp), ini);
@@ -765,6 +778,7 @@ void config_load(Config* c, const char* ini)
                         : _stricmp(cmp, "motion") == 0        ? AB_MOTION
                         : _stricmp(cmp, "savings") == 0       ? AB_SAVINGS
                         : _stricmp(cmp, "features") == 0      ? AB_FEATURES
+                        : _stricmp(cmp, "blockedjobs") == 0   ? AB_BLOCKED
                                                               : AB_ALL;
     }
     /* KnockoutShaders without the cycle: the first one left out all session (to see what it draws) */
@@ -840,5 +854,6 @@ void config_load(Config* c, const char* ini)
         c->fix_timer_churn = ini_int(ini, "PC", "FixTimerChurn", 0) ? 1 : 0;
         c->replace_spinlock = ini_int(ini, "PC", "ReplaceSpinLock", 0) ? 1 : 0;
         c->fast_sem = ini_int(ini, "PC", "FastSemaphore", 0) ? 1 : 0;
+        c->sleep_blocked = ini_int(ini, "PC", "SleepBlockedJobs", 0) ? 1 : 0;
     }
 }

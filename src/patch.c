@@ -79,3 +79,81 @@ int iat_hook(HMODULE mod, const char* func, void* hook, void** orig_out)
     }
     return hits;
 }
+
+/* The stubs must be within +-2 GB of the patched calls (rel32). First choice: the int3
+ * padding between the EXE's functions (METAPHOR.exe has ~740 runs of 20+ bytes); else a
+ * page allocated just below the EXE. */
+int g_sc_force_near; /* tests */
+
+static uint8_t* find_cave(size_t need)
+{
+    uint8_t* text;
+    size_t len;
+    if (!sig_text_range(game_base(), &text, &len))
+        return NULL;
+    size_t run = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (text[i] != 0xCC) {
+            run = 0;
+            continue;
+        }
+        if (++run == need + 2) /* keep one int3 on each side */
+            return text + i + 1 - run + 1;
+    }
+    return NULL;
+}
+
+static uint8_t* g_near;
+static size_t g_near_used;
+
+uint8_t* near_mem(size_t n)
+{
+    if (!g_near) {
+        uint8_t* base = game_base();
+        for (uintptr_t d = 0x10000; d < 0x70000000 && !g_near; d += 0x10000)
+            g_near = (uint8_t*)VirtualAlloc(base - d, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (!g_near)
+            return NULL;
+    }
+    if (g_near_used + n > 0x1000)
+        return NULL;
+    uint8_t* p = g_near + g_near_used;
+    g_near_used = (g_near_used + n + 15) & ~(size_t)15;
+    return p;
+}
+
+/* stub: [mov rdx, <reg>]; jmp qword ptr [rip+0]; dq target */
+uint8_t* near_stub(const uint8_t* prefix, size_t plen, void* target)
+{
+    uint8_t buf[32];
+    size_t n = 0;
+    if (plen)
+        memcpy(buf, prefix, plen);
+    n = plen;
+    buf[n++] = 0xFF, buf[n++] = 0x25;
+    memset(buf + n, 0, 4), n += 4;
+    memcpy(buf + n, &target, 8), n += 8;
+    uint8_t* at = g_sc_force_near ? NULL : find_cave(n);
+    if (at && patch_bytes(at, buf, n))
+        return at;
+    at = near_mem(n);
+    if (!at)
+        return NULL;
+    memcpy(at, buf, n);
+    FlushInstructionCache(GetCurrentProcess(), at, n);
+    return at;
+}
+
+/* a 5-byte call or jump */
+int retarget_rel32(uint8_t* site, void* to)
+{
+    if (site[0] != 0xE8 && site[0] != 0xE9)
+        return 0;
+    intptr_t d = (uint8_t*)to - (site + 5);
+    if (d < INT32_MIN || d > INT32_MAX)
+        return 0;
+    int32_t rel = (int32_t)d;
+    return patch_bytes(site + 1, &rel, 4);
+}
+
+const char* near_where(void) { return g_near ? "in a page below the EXE" : "in the EXE's int3 padding"; }

@@ -14,18 +14,31 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $common = @('-target', 'x86_64-windows-gnu', '-O2', '-Wall', '-Wextra', '-Wno-unused-parameter',
             '-Wno-cast-function-type', '-fno-sanitize=undefined')
 $core = 'config.c', 'log.c', 'sigs.c', 'patch.c', 'timing.c', 'spinlock.c', 'threads.c', 'profiler.c', 'sites.c',
-         'frames.c', 'telemetry.c', 'sampler.c', 'ab.c', 'jobsync.c', 'gpuprobe.c', 'capture.c', 'effects.c',
+         'frames.c', 'telemetry.c', 'sampler.c', 'ab.c', 'jobsync.c', 'jobqueue.c', 'gpuprobe.c', 'capture.c', 'effects.c',
          'meshcensus.c', 'farmesh.c', 'adaptive.c', 'dxbc.c', 'temporal.c', 'motion.c',
          'shadowcull.c',
          'waitprof.c' |
     ForEach-Object { Join-Path $root "src\$_" }
 
-function Zig([string[]]$zigArgs) {
-    # zig writes warnings to stderr; keep PowerShell 5.1 from turning them into errors
-    $ErrorActionPreference = 'Continue'
-    & $py -m ziglang cc @common @zigArgs 2>&1 | ForEach-Object { Write-Host $_ }
-    if ($LASTEXITCODE -ne 0) { throw "zig cc failed: $zigArgs" }
+# compiles run side by side, at most half the logical processors at a time; ZigWait waits for all and
+# shows what they said
+$running = New-Object System.Collections.ArrayList
+$atOnce = [Math]::Max(1, [int]([Environment]::ProcessorCount / 2))
+$logs = New-Item -ItemType Directory -Force "$out\obj_logs"
+function ZigEnd($p) {
+    $p.proc.WaitForExit()
+    Get-Content $p.log, "$($p.log).out" -ErrorAction SilentlyContinue | ForEach-Object { Write-Host $_ }
+    if ($p.proc.ExitCode -ne 0) { throw "zig cc failed: $($p.what)" }
 }
+function Zig([string[]]$zigArgs) {
+    while (@($running | Where-Object { -not $_.proc.HasExited }).Count -ge $atOnce) { Start-Sleep -Milliseconds 50 }
+    $log = "$logs\$($running.Count).txt"
+    $line = (@('-m', 'ziglang', 'cc') + $common + $zigArgs | ForEach-Object { '"' + $_ + '"' }) -join ' '
+    $proc = Start-Process -PassThru -NoNewWindow -FilePath $py -ArgumentList $line -RedirectStandardError $log -RedirectStandardOutput "$log.out"
+    $null = $proc.Handle # else PowerShell 5.1 forgets the exit code
+    $null = $running.Add(@{ proc = $proc; log = $log; what = "$zigArgs" })
+}
+function ZigWait { foreach ($p in $running) { $p.proc.WaitForExit() }; foreach ($p in $running) { ZigEnd $p }; $running.Clear() }
 
 # meshoptimizer (third_party, MIT) for the simpler far meshes: C++ without exceptions or the C++
 # library; meshopt_glue.cpp gives it operator new / delete, so everything links with zig cc
@@ -49,7 +62,6 @@ if ($LASTEXITCODE -ne 0) { throw 'shader compile failed' }
 
 Write-Host 'Building MetaphorCPU.dll'
 Zig (@('-shared', '-o', "$out\MetaphorCPU.dll") + $core + $meshopt + @("$root\src\core.c", "$root\src\dllmain.c"))
-Copy-Item "$out\MetaphorCPU.dll" "$out\MetaphorCPU.asi" -Force
 Copy-Item "$root\config\MetaphorCPU.ini" "$out\MetaphorCPU.ini" -Force
 # the same INI with the Steam Deck profile set, for a Deck that is not recognised by itself
 New-Item -ItemType Directory -Force "$out\Steam Deck" | Out-Null
@@ -65,7 +77,7 @@ Zig @('-o', "$out\MetaphorCPU_Launcher.exe", "$root\launcher\launcher.c", '-lshe
 
 Write-Host 'Building tests'
 Zig (@('-o', "$out\scan_test.exe", "$root\tests\scan_test.c", "$root\tests\test_stubs.c") +
-     ($core | Where-Object { $_ -match 'config|log|sigs|patch|shadowcull' }))
+     ($core | Where-Object { $_ -match 'config|log|sigs|patch|shadowcull|jobqueue|jobsync|spinlock|sites|timing|waitprof' }))
 Zig (@('-o', "$out\hook_test.exe", "$root\tests\hook_test.c", '-DMCPU_TESTS') +
      ($core | Where-Object { $_ -match 'config|log|sigs|patch|shadowcull' }))
 Zig (@('-o', "$out\lock_test.exe", "$root\tests\lock_test.c", "$root\tests\test_stubs.c") +
@@ -76,6 +88,8 @@ Zig @('-o', "$out\frame_test.exe", "$root\tests\frame_test.c", '-ld3d11', '-lwin
 Zig @('-o', "$out\ab_test.exe", "$root\tests\ab_test.c", '-lwinmm')
 Zig (@('-o', "$out\sem_test.exe", "$root\tests\sem_test.c", "$root\tests\test_stubs.c", '-lwinmm') +
      ($core | Where-Object { $_ -match 'config|log|sites|timing|jobsync|spinlock|waitprof' }))
+Zig (@('-o', "$out\jobqueue_test.exe", "$root\tests\jobqueue_test.c", "$root\tests\test_stubs.c", '-DMCPU_TESTS', '-lwinmm') +
+     ($core | Where-Object { $_ -match 'config|log|sites|timing|jobsync|jobqueue|spinlock|waitprof|sigs|patch' }))
 Zig (@('-o', "$out\preset_test.exe", "$root\tests\preset_test.c", "$root\tests\test_stubs.c") +
      ($core | Where-Object { $_ -match 'config|log' }))
 Zig (@('-o', "$out\capture_test.exe", "$root\tests\capture_test.c", "$root\tests\test_stubs.c") +
@@ -87,7 +101,7 @@ Zig (@('-o', "$out\fx_test.exe", "$root\tests\fx_test.c", "$root\tests\test_stub
 Zig (@('-o', "$out\config_test.exe", "$root\tests\config_test.c", "$root\tests\test_stubs.c") +
      ($core | Where-Object { $_ -match 'config|log' }))
 Zig (@('-o', "$out\telemetry_parse_test.exe", "$root\tests\telemetry_parse_test.c", "$root\tests\test_stubs.c") +
-     ($core | Where-Object { $_ -match 'config|log|sites|sigs|sampler|timing|waitprof' }))
+     ($core | Where-Object { $_ -match 'config|log|sites|sigs|sampler|timing|waitprof|jobqueue|jobsync|spinlock|patch' }))
 Zig (@('-o', "$out\farmesh_test.exe", "$root\tests\farmesh_test.c", "$root\tests\test_stubs.c", '-ld3d11') +
      $meshopt + ($core | Where-Object { $_ -match 'config|log|meshcensus' }))
 Zig (@('-o', "$out\adaptive_test.exe", "$root\tests\adaptive_test.c", "$root\tests\test_stubs.c") +
@@ -99,6 +113,8 @@ New-Item -ItemType Directory -Force "$out\mockgame" | Out-Null
 Zig @('-shared', '-o', "$out\mockgame\winmm.dll", "$root\tests\mock_winmm.c")
 Zig @('-o', "$out\mockgame\mock_game.exe", "$root\tests\mock_game.c", '-lwinmm')
 
+ZigWait
+Copy-Item "$out\MetaphorCPU.dll" "$out\MetaphorCPU.asi" -Force
 Get-ChildItem $out -Include *.pdb, *.lib -Recurse | Remove-Item -Force
 Write-Host "Done -> $out"
 
@@ -147,4 +163,5 @@ if ($RunTests) {
     & "$out\telemetry_parse_test.exe"
     & "$out\config_test.exe"
     & "$out\lock_test.exe" 2 8 100000
+    & "$out\jobqueue_test.exe" 2
 }

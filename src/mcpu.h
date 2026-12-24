@@ -11,7 +11,7 @@
 #include <mmsystem.h>
 #include <stdint.h>
 
-#define MCPU_VERSION "0.53.0"
+#define MCPU_VERSION "0.54.0"
 
 /* ------------------------------------------------------------------ config */
 typedef struct Config {
@@ -69,14 +69,20 @@ typedef struct Config {
 
     int sampler_hz;           /* 0 = off; else sample busy threads' code locations */
     int sampler_threads;      /* busiest threads sampled in addition to the main thread */
+    int sampler_sec;          /* stop after this long, 0 = never, -1 = when the A/B comparison starts */
 
     int ab_enabled;           /* alternate game-as-is (A) and the configured fixes (B) in one session */
     int ab_switch_sec;
     int ab_start_after_sec; /* [ABTest] StartAfterSec: a cycle holds its first variant this long (loading, warming up) */
+    int ab_wait_for_play;   /* ... counted from when the game world shows: not on the title screen or while loading */
     int ab_compare;           /* AB_ALL, the setting(s) A turns off (shadowcull|preciseusleep|animcull|cpu), or AB_QUALITY (cycle) */
 
     int fast_sem;             /* replace the engine's wake-all + handshake semaphore (startup only) */
     int sem_spin;             /* polls before a semaphore wait goes to sleep */
+    int sleep_blocked;        /* jobs that wait for another job step aside instead of going round (needs fast_sem) */
+    int sleep_blocked_wake;   /* workers woken when they come back: 0 as needed, 1 one, 2 all */
+    int job_profile;          /* diagnostic: 1 count and time the engine's jobs by their code, 2 record them too */
+    int job_profile_sec;      /* ... the counting ends after this long, 0 = never, -1 = when the A/B comparison starts */
 
     int gpu_probe;            /* diagnostic: count draws per render pass, find the shadow-map passes */
     int gpu_timing;           /* diagnostic: GPU time per render pass (D3D11 timestamp queries) */
@@ -182,7 +188,7 @@ typedef struct Config {
     int q_active;             /* any of the above in use (installs the hooks) */
 } Config;
 
-enum { AB_ALL = 0, AB_SHADOWCULL, AB_PRECISE_USLEEP, AB_ANIMCULL, AB_CPU, AB_QUALITY, AB_CHARMODES, AB_FAR, AB_BUBBLE, AB_GPU, AB_SHADOWREFRESH, AB_EFFECTS, AB_FARMESH, AB_FMSHADOW, AB_OVERALL, AB_OCCLUSION, AB_KNOCKOUT, AB_OUTLINES, AB_LOOK, AB_LINES, AB_STAB, AB_SMAA, AB_MOTION, AB_SAVINGS, AB_FEATURES };
+enum { AB_ALL = 0, AB_SHADOWCULL, AB_PRECISE_USLEEP, AB_ANIMCULL, AB_CPU, AB_QUALITY, AB_CHARMODES, AB_FAR, AB_BUBBLE, AB_GPU, AB_SHADOWREFRESH, AB_EFFECTS, AB_FARMESH, AB_FMSHADOW, AB_OVERALL, AB_OCCLUSION, AB_KNOCKOUT, AB_OUTLINES, AB_LOOK, AB_LINES, AB_STAB, AB_SMAA, AB_MOTION, AB_SAVINGS, AB_FEATURES, AB_BLOCKED };
 
 extern Config g_cfg;
 extern HMODULE g_self;
@@ -251,6 +257,11 @@ int patch_bytes(void* dst, const void* src, size_t n);
 int patch_abs_jmp(void* at, void* to, size_t room);
 void* make_trampoline(const uint8_t* orig, size_t prologue_len);
 int iat_hook(HMODULE mod, const char* func, void* hook, void** orig_out);
+/* [prefix]; jump to target: within +-2 GB of the game's code, so that a 5-byte call there reaches it */
+uint8_t* near_stub(const uint8_t* prefix, size_t plen, void* target);
+int retarget_rel32(uint8_t* site, void* to);
+uint8_t* near_mem(size_t n); /* executable memory there */
+const char* near_where(void); /* where the stubs are, for the log */
 
 /* ------------------------------------------------------------------ timing (timing.c) */
 extern VOID (WINAPI* o_Sleep)(DWORD);
@@ -271,6 +282,28 @@ DWORD timing_index_tid(int index);
 int jobsync_init(void);
 int mcpu_sem_wait(void* sem, int timeout_us);
 int mcpu_sem_post(void* sem, int n);
+int jobsync_try(void* sem);                    /* take a unit without waiting */
+int jobsync_sleep(void* sem, DWORD ms);        /* until units come; 0 = the time ran out */
+void jobsync_give(void* sem, int n);           /* n units, waking nobody */
+void jobsync_wake(void* sem, int n);           /* n sleepers */
+LONG jobsync_count(void* sem);
+LONG jobsync_asleep(void* sem);
+
+/* ------------------------------------------------------------------ job queues (jobqueue.c) */
+typedef struct JobSites {
+    uint8_t *loop;            /* the worker loop, from the take call's arguments on */
+    uint8_t *take_call, *done_call, *done_call2; /* in the loop; the last: after a job that threw */
+    uint8_t *flush;           /* the job that waits for its queue to run empty */
+    uint8_t *requeue;         /* "not ready: put me back"; its callers follow */
+    int callers;
+    uint8_t *caller[64];
+} JobSites;
+int jobqueue_find(uint8_t* base, JobSites* s);
+int jobqueue_install(uint8_t* base);
+void jobqueue_report(double seconds, LONG64 frames);
+int jobqueue_worker_job(int i, DWORD* tid, void** job); /* the i-th worker and its job (NULL: none); 0 = no such */
+#define TOP_JOBS 3
+void* jobqueue_top_job(int i); /* the jobs that ran longest in the last window (0 = the longest; NULL: none) */
 uint64_t qpc_now(void);
 double qpc_to_us(uint64_t ticks);
 
@@ -498,6 +531,7 @@ int shadowcull_resolve(uint8_t* base, ShadowSites* s, int verbose);
 int shadowcull_selftest(const ShadowSites* s);
 void shadowcull_install(void);
 void shadowcull_report(double seconds);
+int shadowcull_world_nodes(void);
 void shadowcull_query_result(int slot, int64_t samples);
 int shadowcull_current_cascade(void);
 
@@ -533,6 +567,13 @@ void mcpu_register_own_thread(DWORD tid);
 void ab_start(void);
 const char* ab_window_tag(void);
 void ab_after_window(void);
+int ab_started(void);
+/* the next window's number while the first variant is held: up to 0, over again while there is no game world to see, but
+ * never for more than 8 minutes */
+static inline int ab_countdown(int window, int start, int in_play, int held_sec)
+{
+    return in_play || held_sec >= 480 ? window + 1 : start;
+}
 int ab_shot_count(void);
 const char* ab_shot_name(int i);
 void ab_shot_apply(int i);

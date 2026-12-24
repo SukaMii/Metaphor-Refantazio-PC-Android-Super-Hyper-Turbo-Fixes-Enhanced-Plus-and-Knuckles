@@ -267,9 +267,13 @@ int mcpu_init(HMODULE self, const char* ini_override)
                      patch_abs_jmp(g_targets.sem_post, (void*)mcpu_sem_post, 14);
             LOGI("Patch job semaphore (wake-one, non-blocking post, %d polls before sleeping) -> %s%s",
                  g_cfg.sem_spin, ok ? "replaced" : "FAILED", g_cfg.ab_enabled ? " [fixed for both A/B halves]" : "");
+            if (ok)
+                jobqueue_install(g_game_base);
         } else {
             LOGI("Patch job semaphore -> skipped (signatures or WaitOnAddress missing)");
         }
+    } else if (g_cfg.sleep_blocked || g_cfg.job_profile) {
+        LOGI("Job queues: SleepBlockedJobs and [Profiler] Jobs need FastSemaphore=1; left as they are");
     }
     if (g_targets.yield) {
         g_engine_main_tid = g_targets.main_tid;

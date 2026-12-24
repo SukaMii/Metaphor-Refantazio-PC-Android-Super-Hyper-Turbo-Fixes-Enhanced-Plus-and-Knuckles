@@ -29,6 +29,7 @@
 
 static Config s_a, s_b;
 static int s_active, s_mode, s_window, s_windows;
+static int s_start, s_held; /* the window it starts from (negative: the first variant held), seconds held so far */
 
 /* Compare=quality: a cycle through variants that each change one thing in the picture,
  * against the INI as written (variant 0). Measures what each area costs. */
@@ -94,6 +95,9 @@ static const char* const s_qname_feat[QV] = {
     "mod-defaults", "stabilise-characters", "stabilise-whole-image", "stabilise-8-neighbours", "steady-all-limbs",
     "steady-limbs-20m", "steady-image"};
 #define FV_NO_CPU 2
+/* Compare=blockedjobs: jobs that wait for another one go round in their queue, as in the game / are set aside until a job
+ * ends (SleepBlockedWake as in the INI) */
+static const char* const s_qname_blocked[QV] = {"blocked-go-round", "blocked-aside"};
 static const char* s_qname_ko[QV];
 static const char* const* s_qname = s_qname_quality;
 static int s_qn = QV;
@@ -120,6 +124,8 @@ static void copy_runtime(Config* dst, const Config* src)
     memcpy(dst->fast_thread_names, src->fast_thread_names, sizeof(dst->fast_thread_names));
     dst->main_priority = src->main_priority;
     dst->worker_priority = src->worker_priority;
+    dst->sleep_blocked = src->sleep_blocked;
+    dst->sleep_blocked_wake = src->sleep_blocked_wake;
     dst->shadow_cull = src->shadow_cull;
     dst->shadow_skinned_pct = src->shadow_skinned_pct;
     dst->q_characters = src->q_characters;
@@ -173,7 +179,7 @@ static int cycling(void)
            g_cfg.ab_compare == AB_OCCLUSION || g_cfg.ab_compare == AB_KNOCKOUT || g_cfg.ab_compare == AB_OUTLINES ||
            g_cfg.ab_compare == AB_LOOK || g_cfg.ab_compare == AB_LINES || g_cfg.ab_compare == AB_STAB ||
            g_cfg.ab_compare == AB_SMAA || g_cfg.ab_compare == AB_MOTION || g_cfg.ab_compare == AB_SAVINGS ||
-           g_cfg.ab_compare == AB_FEATURES;
+           g_cfg.ab_compare == AB_FEATURES || g_cfg.ab_compare == AB_BLOCKED;
 }
 
 static void apply(int mode)
@@ -334,6 +340,17 @@ void ab_start(void)
             s_qn = 3;
         }
         break;
+    case AB_BLOCKED:
+        for (int i = 0; i < QV; i++) {
+            s_q[i] = g_cfg;
+            s_q[i].sleep_blocked = i > 0;
+        }
+        s_qname = s_qname_blocked;
+        s_qn = 2;
+        if (!g_cfg.fast_sem)
+            LOGI("A/B: Compare=blockedjobs needs the replaced job semaphore ([JobSync] FastSemaphore=1, on PC [PC] "
+                 "FastSemaphore=1): all variants are the same");
+        break;
     case AB_FEATURES:
         for (int i = 0; i < QV; i++)
             s_q[i] = g_cfg;
@@ -342,6 +359,7 @@ void ab_start(void)
         s_q[FV_NO_CPU].replace_spinlock = 0, s_q[FV_NO_CPU].affinity_mode = 0, s_q[FV_NO_CPU].main_cores_auto = 0;
         s_q[FV_NO_CPU].main_cores = 0, s_q[FV_NO_CPU].fast_thread_names[0] = 0;
         s_q[FV_NO_CPU].main_priority = 99, s_q[FV_NO_CPU].worker_priority = 99;
+        s_q[FV_NO_CPU].sleep_blocked = 0;
         s_q[3].q_farmesh = 0;
         s_q[4].q_shadow_refresh = 1;
         s_q[5].q_shadow_dist = 0;
@@ -477,6 +495,7 @@ void ab_start(void)
         s_a.fix_timer_churn = 0;
         s_a.precise_usleep = 0;
         s_a.replace_spinlock = 0;
+        s_a.sleep_blocked = 0;
         s_a.affinity_mode = 0;
         s_a.main_cores_auto = 0;
         s_a.main_cores = 0;
@@ -490,7 +509,13 @@ void ab_start(void)
     if (s_windows < 2)
         s_windows = 2;
     s_active = 1;
-    if (g_cfg.ab_compare == AB_SAVINGS)
+    if (g_cfg.ab_compare == AB_BLOCKED)
+        LOGI("Blocked jobs cycle: jobs that wait for another one go round in their queue as in the game, then are set aside "
+             "until a job ends; %d s each, repeated, after the first variant held for %d s%s; first window of each is a "
+             "transition",
+             s_windows * g_cfg.prof_interval_sec, g_cfg.ab_start_after_sec,
+             g_cfg.ab_wait_for_play ? " in the game world" : "");
+    else if (g_cfg.ab_compare == AB_SAVINGS)
         LOGI("Savings cycle: the stabilisation with the characters' motion (characters %.0f%%, the rest %.0f%%), then the "
              "skinned vertices only within 20 m (when more than %d characters are within %.0f m) / the world's textures "
              "+0.5 mip / the world's 4 neighbours / all three; %d s each, repeated; first window of each is a transition",
@@ -593,7 +618,13 @@ void ab_start(void)
     apply(0);
     if (cycling() && g_cfg.ab_start_after_sec > 0) /* these windows count as transitions: the tools leave them out */
         s_window = -(g_cfg.ab_start_after_sec / (g_cfg.prof_interval_sec ? g_cfg.prof_interval_sec : 10));
+    if (cycling() && g_cfg.ab_wait_for_play && s_window == 0)
+        s_window = -1;
+    s_start = s_window;
 }
+
+/* the first variant is no longer held: the comparison runs (0 also without one) */
+int ab_started(void) { return s_active && s_window >= 0; }
 
 const char* ab_window_tag(void)
 {
@@ -612,6 +643,14 @@ void ab_after_window(void)
 {
     if (!s_active)
         return;
+    if (s_window < 0) {
+        const int nodes = g_cfg.ab_wait_for_play ? shadowcull_world_nodes() : -1;
+        s_held += g_cfg.prof_interval_sec;
+        s_window = ab_countdown(s_window, s_start, nodes < 0 || nodes >= 20, s_held);
+        if (s_window == 0)
+            LOGI("The comparison starts now (%d objects in the nearest shadow pass)", nodes);
+        return;
+    }
     if (++s_window >= s_windows)
         apply(cycling() ? (s_mode + 1) % s_qn : !s_mode);
 }

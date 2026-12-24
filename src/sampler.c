@@ -20,6 +20,15 @@ static struct {
 } g_sect[MAX_SECTS];
 static int g_nsect;
 
+/* loaded modules, classified once per profiler window (outside any suspension) */
+#define MAX_MODS 256
+typedef struct Mod {
+    uint8_t* base;
+    uint8_t* end;
+    char name[32];
+    int skip; /* system/runtime/emulator/our own module: not interesting as a caller */
+} Mod;
+
 typedef struct Target {
     DWORD tid;
     HANDLE h;
@@ -30,20 +39,18 @@ typedef struct Target {
     LONG64 samples;
     LONG64 in_game; /* samples whose leaf is in METAPHOR.exe */
     LONG64 in_sect[MAX_SECTS];
+    LONG64 in_mod[MAX_MODS];
 } Target;
 
 static Target g_t[SLOTS];
 static int g_nt;
+static Target g_job[TOP_JOBS]; /* the jobs that ran longest in the last window, on whichever worker runs them */
+static void* g_job_fn[TOP_JOBS];
+static HANDLE g_worker_h[32];
+static volatile LONG g_stopped;
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static uint8_t *g_text, *g_text_end;
 
-/* loaded modules, classified once per profiler window (outside any suspension) */
-#define MAX_MODS 256
-typedef struct Mod {
-    uint8_t* base;
-    uint8_t* end;
-    int skip; /* system/runtime/emulator/our own module: not interesting as a caller */
-} Mod;
 static Mod g_mods[MAX_MODS];
 static int g_nmods;
 
@@ -73,6 +80,7 @@ static void refresh_modules(void)
         Mod* m = &g_mods[g_nmods++];
         m->base = (uint8_t*)mi.lpBaseOfDll;
         m->end = m->base + mi.SizeOfImage;
+        snprintf(m->name, sizeof(m->name), "%s", name);
         m->skip = (m->base == game_base());
         for (unsigned k = 0; k < sizeof(skip) / sizeof(skip[0]) && !m->skip; k++)
             if (strncmp(name, skip[k], strlen(skip[k])) == 0)
@@ -165,6 +173,11 @@ static void sample_one(Target* t)
             t->in_sect[s]++;
             break;
         }
+    for (int m = 0; m < g_nmods; m++)
+        if ((uint8_t*)leaf >= g_mods[m].base && (uint8_t*)leaf < g_mods[m].end) {
+            t->in_mod[m]++;
+            break;
+        }
     site_add(&t->leaf, func_start(leaf), 1);
     int have_game = 0, have_lib = 0;
     if ((uint8_t*)leaf >= g_text && (uint8_t*)leaf < g_text_end) {
@@ -187,6 +200,31 @@ static void sample_one(Target* t)
     }
 }
 
+/* the workers that are in one of the jobs of interest right now */
+static void sample_jobs(void)
+{
+    for (int i = 0; i < (int)(sizeof(g_worker_h) / sizeof(g_worker_h[0])); i++) {
+        DWORD tid;
+        void* job;
+        int k = 0;
+        if (!jobqueue_worker_job(i, &tid, &job))
+            break;
+        while (k < TOP_JOBS && (!job || g_job_fn[k] != job))
+            k++;
+        if (k == TOP_JOBS)
+            continue;
+        if (!g_worker_h[i])
+            g_worker_h[i] = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, tid);
+        g_job[k].h = g_worker_h[i];
+        sample_one(&g_job[k]);
+    }
+}
+
+static int sampler_on(double sec)
+{
+    return g_cfg.sampler_sec < 0 ? !ab_started() : !g_cfg.sampler_sec || sec < g_cfg.sampler_sec;
+}
+
 static DWORD WINAPI sampler_thread(LPVOID unused)
 {
     (void)unused;
@@ -194,13 +232,17 @@ static DWORD WINAPI sampler_thread(LPVOID unused)
     DWORD period = 1000u / (DWORD)g_cfg.sampler_hz;
     if (!period)
         period = 1;
-    for (;;) {
+    const uint64_t start = qpc_now();
+    while (sampler_on(qpc_to_us(qpc_now() - start) / 1e6)) {
         Sleep(period);
         AcquireSRWLockExclusive(&g_lock);
         for (int i = 0; i < g_nt; i++)
             sample_one(&g_t[i]);
+        sample_jobs();
         ReleaseSRWLockExclusive(&g_lock);
     }
+    InterlockedExchange(&g_stopped, 1);
+    LOGI("Sampler: stopped after %.0f s", qpc_to_us(qpc_now() - start) / 1e6);
     return 0;
 }
 
@@ -235,7 +277,7 @@ void sampler_start(void)
 
 void sampler_set_targets(const DWORD* tids, const char (*names)[72], int n)
 {
-    if (g_cfg.sampler_hz <= 0)
+    if (g_cfg.sampler_hz <= 0 || g_stopped)
         return;
     AcquireSRWLockExclusive(&g_lock);
     refresh_modules();
@@ -290,35 +332,70 @@ static void print_top(const char* label, SiteTable* st, LONG64 total)
         LOGI("%s", line);
 }
 
+static void print_modules(const Target* t)
+{
+    char line[400];
+    int k = snprintf(line, sizeof(line), "      executing in:");
+    LONG64 left = t->samples;
+    unsigned char done[MAX_MODS] = {0};
+    for (int i = 0; i < 8; i++) {
+        int best = -1;
+        for (int m = 0; m < g_nmods; m++)
+            if (!done[m] && t->in_mod[m] > 0 && (best < 0 || t->in_mod[m] > t->in_mod[best]))
+                best = m;
+        if (best < 0 || k > (int)sizeof(line) - 60)
+            break;
+        done[best] = 1;
+        left -= t->in_mod[best];
+        k += snprintf(line + k, sizeof(line) - k, " %s %.0f%%,", g_mods[best].name, t->in_mod[best] * 100.0 / t->samples);
+    }
+    LOGI("%s elsewhere %.0f%%", line, left * 100.0 / t->samples);
+}
+
+static void report_target(Target* t, void* job)
+{
+    if (!t->samples)
+        return;
+    if (job) {
+        char at[64];
+        LOGI("  samples: job %s (%lld samples, %.0f%% directly in game code)", fmt_addr(job, at, sizeof(at)), t->samples,
+             t->in_game * 100.0 / t->samples);
+    } else {
+        LOGI("  samples: tid %lu '%s' (%lld samples, %.0f%% directly in game code)", t->tid, t->name, t->samples,
+             t->in_game * 100.0 / t->samples);
+    }
+    char where[240];
+    int w = snprintf(where, sizeof(where), "      where:");
+    LONG64 inside = 0;
+    for (int s = 0; s < g_nsect; s++) {
+        inside += t->in_sect[s];
+        if (t->in_sect[s] && w < (int)sizeof(where) - 40)
+            w += snprintf(where + w, sizeof(where) - w, " %s %.0f%%,", g_sect[s].name, t->in_sect[s] * 100.0 / t->samples);
+    }
+    snprintf(where + w, sizeof(where) - w, " outside the game %.0f%%", (t->samples - inside) * 100.0 / t->samples);
+    LOGI("%s", where);
+    print_modules(t);
+    print_top("executing", &t->leaf, t->samples);
+    print_top("game function on the stack", &t->game, t->samples);
+    print_top("library it is in (DXVK, steam, ...)", &t->lib, t->samples);
+    memset(t->in_sect, 0, sizeof(t->in_sect));
+    memset(t->in_mod, 0, sizeof(t->in_mod));
+    memset(&t->leaf, 0, sizeof(t->leaf));
+    memset(&t->game, 0, sizeof(t->game));
+    memset(&t->lib, 0, sizeof(t->lib));
+    t->samples = t->in_game = 0;
+}
+
 void sampler_report(void)
 {
     if (g_cfg.sampler_hz <= 0)
         return;
     AcquireSRWLockExclusive(&g_lock);
-    for (int i = 0; i < g_nt; i++) {
-        Target* t = &g_t[i];
-        if (!t->samples)
-            continue;
-        LOGI("  samples: tid %lu '%s' (%lld samples, %.0f%% directly in game code)", t->tid, t->name, t->samples,
-             t->in_game * 100.0 / t->samples);
-        char where[240];
-        int w = snprintf(where, sizeof(where), "      where:");
-        LONG64 inside = 0;
-        for (int s = 0; s < g_nsect; s++) {
-            inside += t->in_sect[s];
-            if (t->in_sect[s] && w < (int)sizeof(where) - 40)
-                w += snprintf(where + w, sizeof(where) - w, " %s %.0f%%,", g_sect[s].name, t->in_sect[s] * 100.0 / t->samples);
-        }
-        snprintf(where + w, sizeof(where) - w, " outside the game %.0f%%", (t->samples - inside) * 100.0 / t->samples);
-        LOGI("%s", where);
-        memset(t->in_sect, 0, sizeof(t->in_sect));
-        print_top("executing", &t->leaf, t->samples);
-        print_top("game function on the stack", &t->game, t->samples);
-        print_top("library it is in (DXVK, steam, ...)", &t->lib, t->samples);
-        memset(&t->leaf, 0, sizeof(t->leaf));
-        memset(&t->game, 0, sizeof(t->game));
-        memset(&t->lib, 0, sizeof(t->lib));
-        t->samples = t->in_game = 0;
+    for (int i = 0; i < g_nt; i++)
+        report_target(&g_t[i], NULL);
+    for (int k = 0; k < TOP_JOBS; k++) {
+        report_target(&g_job[k], g_job_fn[k]);
+        g_job_fn[k] = jobqueue_top_job(k); /* for the next window */
     }
     ReleaseSRWLockExclusive(&g_lock);
 }

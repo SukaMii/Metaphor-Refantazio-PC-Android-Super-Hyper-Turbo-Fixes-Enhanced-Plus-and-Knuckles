@@ -1540,87 +1540,12 @@ __declspec(dllexport) void MetaphorCPU_VerifyCounts(LONG64* checked, LONG64* dre
 }
 
 /* ---------------------------------------------------------------- patching */
-/* The stubs must be within +-2 GB of the patched calls (rel32). First choice: the int3
- * padding between the EXE's functions (METAPHOR.exe has ~740 runs of 20+ bytes); else a
- * page allocated just below the EXE. */
-int g_sc_force_near; /* tests */
-
-static uint8_t* find_cave(size_t need)
-{
-    uint8_t* text;
-    size_t len;
-    if (!sig_text_range(game_base(), &text, &len))
-        return NULL;
-    size_t run = 0;
-    for (size_t i = 0; i < len; i++) {
-        if (text[i] != 0xCC) {
-            run = 0;
-            continue;
-        }
-        if (++run == need + 2) /* keep one int3 on each side */
-            return text + i + 1 - run + 1;
-    }
-    return NULL;
-}
-
-static uint8_t* g_near;
-static size_t g_near_used;
-
-static uint8_t* near_mem(size_t n)
-{
-    if (!g_near) {
-        uint8_t* base = game_base();
-        for (uintptr_t d = 0x10000; d < 0x70000000 && !g_near; d += 0x10000)
-            g_near = (uint8_t*)VirtualAlloc(base - d, 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-        if (!g_near)
-            return NULL;
-    }
-    if (g_near_used + n > 0x1000)
-        return NULL;
-    uint8_t* p = g_near + g_near_used;
-    g_near_used = (g_near_used + n + 15) & ~(size_t)15;
-    return p;
-}
-
-/* stub: [mov rdx, <reg>]; jmp qword ptr [rip+0]; dq target */
-static uint8_t* make_stub(const uint8_t* prefix, size_t plen, void* target)
-{
-    uint8_t buf[32];
-    size_t n = 0;
-    if (plen)
-        memcpy(buf, prefix, plen);
-    n = plen;
-    buf[n++] = 0xFF, buf[n++] = 0x25;
-    memset(buf + n, 0, 4), n += 4;
-    memcpy(buf + n, &target, 8), n += 8;
-    uint8_t* at = g_sc_force_near ? NULL : find_cave(n);
-    if (at && patch_bytes(at, buf, n))
-        return at;
-    at = near_mem(n);
-    if (!at)
-        return NULL;
-    memcpy(at, buf, n);
-    FlushInstructionCache(GetCurrentProcess(), at, n);
-    return at;
-}
-
-static int retarget_call(uint8_t* site, void* to)
-{
-    if (site[0] != 0xE8)
-        return 0;
-    intptr_t d = (uint8_t*)to - (site + 5);
-    if (d < INT32_MIN || d > INT32_MAX)
-        return 0;
-    int32_t rel = (int32_t)d;
-    return patch_bytes(site + 1, &rel, 4);
-}
-
 #ifdef MCPU_TESTS
 uint8_t* shadowcull_test_make_stub(const uint8_t* prefix, size_t plen, void* target)
 {
-    return make_stub(prefix, plen, target);
+    return near_stub(prefix, plen, target);
 }
-int shadowcull_test_retarget(uint8_t* site, void* to) { return retarget_call(site, to); }
+int shadowcull_test_retarget(uint8_t* site, void* to) { return retarget_rel32(site, to); }
 #endif
 
 /* ---------------------------------------------------------------- scene passes ([Quality]) */
@@ -1942,8 +1867,8 @@ static void scene_install(void)
         int m = S.scene_mode[i];
         o_scene[m] = (interp_t)S.scene_interp[m];
         if (!stubs[m])
-            stubs[m] = m == 0 ? make_stub(pre0, sizeof(pre0), hooks[m]) : make_stub(pre23, sizeof(pre23), hooks[m]);
-        if (stubs[m] && retarget_call(S.scene_site[i], stubs[m]))
+            stubs[m] = m == 0 ? near_stub(pre0, sizeof(pre0), hooks[m]) : near_stub(pre23, sizeof(pre23), hooks[m]);
+        if (stubs[m] && retarget_rel32(S.scene_site[i], stubs[m]))
             done++;
     }
     LOGI("Quality: scene-pass hooks %d of %d installed (interpreter modes 0/2/3); characters = skinned geometries%s",
@@ -1976,16 +1901,16 @@ void shadowcull_install(void)
     o_interp = (interp_t)S.interp;
     o_begin = (begin_t)S.begin;
     static const uint8_t mov_rdx_rdi[3] = {0x48, 0x89, 0xFA}, mov_rdx_rbx[3] = {0x48, 0x89, 0xDA};
-    uint8_t* st_begin = make_stub(NULL, 0, (void*)sc_cascade_begin);
-    uint8_t* st_a = make_stub(mov_rdx_rdi, 3, (void*)sc_exec_a);
-    uint8_t* st_b = make_stub(mov_rdx_rbx, 3, (void*)sc_exec_b);
+    uint8_t* st_begin = near_stub(NULL, 0, (void*)sc_cascade_begin);
+    uint8_t* st_a = near_stub(mov_rdx_rdi, 3, (void*)sc_exec_a);
+    uint8_t* st_b = near_stub(mov_rdx_rbx, 3, (void*)sc_exec_b);
     if (!st_begin || !st_a || !st_b) {
         LOGI("Shadow cull -> no room for the call stubs, not installed");
         return;
     }
     /* order: the per-node hooks first, the cascade hook (which arms them) last */
-    int ok = retarget_call(S.exec_a_site, st_a) && retarget_call(S.exec_b_site, st_b) &&
-             retarget_call(S.begin_site, st_begin);
+    int ok = retarget_rel32(S.exec_a_site, st_a) && retarget_rel32(S.exec_b_site, st_b) &&
+             retarget_rel32(S.begin_site, st_begin);
     g_installed = ok;
     if (ok && g_cfg.q_active) {
         scene_install();
@@ -2005,15 +1930,15 @@ void shadowcull_install(void)
             LOGI("Quality: shadow distance cap %s", g_shadow_cap ? "installed (ShadowDistance)" : "NOT installed");
         }
         if (S.shadow_done_site && S.frame_slot) {
-            uint8_t* st = make_stub(NULL, 0, (void*)sc_shadow_done);
+            uint8_t* st = near_stub(NULL, 0, (void*)sc_shadow_done);
             o_shadow_done = (matwrite_t)rel_target(S.shadow_done_site, 1, 5);
-            if (!st || !retarget_call(S.shadow_done_site, st))
+            if (!st || !retarget_rel32(S.shadow_done_site, st))
                 o_shadow_done = NULL;
             LOGI("Quality: far shadow refresh %s", o_shadow_done ? "installed (FarShadowRefresh)" : "NOT installed");
         }
     }
     LOGI("Shadow cull -> %s, stubs %s (%s, margin %d%% of the cascade width)%s", ok ? "installed" : "FAILED",
-         g_near ? "in a page below the EXE" : "in the EXE's int3 padding",
+         near_where(),
          g_cfg.shadow_verify ? "VERIFY: nothing skipped, would-be-skipped draws measured with occlusion queries"
                              : (g_cfg.shadow_cull ? "skipping casters outside each cascade" : "off"),
          g_cfg.shadow_margin_pct, g_cfg.ab_enabled ? " [switched by A/B]" : "");
@@ -2365,6 +2290,11 @@ int shadowcull_selftest(const ShadowSites* sites)
 }
 
 /* ---------------------------------------------------------------- report */
+static volatile LONG g_world_nodes; /* objects in the nearest shadow pass in the last window */
+
+/* is there a game world to see? 0 on the title screen and while loading; -1 = not known (no culling installed) */
+int shadowcull_world_nodes(void) { return g_installed ? g_world_nodes : -1; }
+
 void shadowcull_report(double seconds)
 {
     static CasStats p[MAX_CASCADES];
@@ -2375,8 +2305,10 @@ void shadowcull_report(double seconds)
     for (int k = 0; k < MAX_CASCADES; k++) {
         CasStats now = g_cs[k];
         LONG64 passes = now.passes - p[k].passes;
-        if (k == 0)
+        if (k == 0) {
             frames = passes;
+            g_world_nodes = passes > 0 ? (LONG)((now.nodes_a - p[k].nodes_a + now.nodes_b - p[k].nodes_b) / passes) : 0;
+        }
         if (passes <= 0) {
             p[k] = now;
             continue;

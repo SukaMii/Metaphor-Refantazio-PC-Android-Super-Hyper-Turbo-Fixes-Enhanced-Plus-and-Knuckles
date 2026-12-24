@@ -16,6 +16,9 @@ const char* fmt_addr(void* p, char* buf, size_t cap)
 }
 
 DWORD threads_main_tid(void) { return 0; }
+const char* g_test_tag = ""; /* the window's name, for the test to set */
+const char* ab_window_tag(void) { return g_test_tag; }
+int ab_started(void) { return 0; }
 
 int threads_lookup(DWORD tid, char* name, size_t cap, int* kind)
 {

@@ -255,6 +255,7 @@ static void report(double seconds, NtQueryInformationThread_t nqit, GetThreadDes
                  main_pct, busiest);
     }
 
+    jobqueue_report(seconds, df);
     gpuprobe_report(seconds);
     shadowcull_report(seconds);
     telemetry_report(seconds);

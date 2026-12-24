@@ -136,6 +136,42 @@ int main(void)
                o.q_stab_hooks, o.q_mv_hooks);
         fails += !ok;
     }
+    /* the comparison waits for the game world: the countdown starts over on the title screen, but not for ever */
+    {
+        Config a;
+        load("android", "\n[Sampler]\nHz=100\nSeconds=-1\n[Profiler]\nJobsSeconds=-1\n[ABTest]\nEnabled=1\n"
+             "Compare=blockedjobs\nStartAfterSec=30\nWaitForPlay=1", &a);
+        int w = -6, held = 0, title = 0, play = 0, never = 0;
+        for (; title < 30; title++) /* 150 s of title screen and loading, one window with the world in between */
+            w = ab_countdown(w, -6, title == 12, held += 5);
+        int before = w;
+        while (w < 0)
+            w = ab_countdown(w, -6, 1, held += 5), play++;
+        for (w = -6, held = 0; w < 0 && never < 1000; never++)
+            w = ab_countdown(w, -6, 0, held += 5);
+        int ok = a.sampler_sec == -1 && a.job_profile_sec == -1 && a.ab_wait_for_play && a.ab_start_after_sec == 30 &&
+                 before == -6 && play == 6 && never == 101;
+        printf("  [%s] WaitForPlay: starts %d windows after the world shows, in any case after %d s\n",
+               ok ? "PASS" : "FAIL", play, never * 5);
+        fails += !ok;
+    }
+    /* jobs set aside while they wait: on for Android; on PC and the Deck opted into like the other CPU fixes */
+    {
+        Config a, a0, a1, p, p0, p1, d;
+        load("android", "", &a);
+        load("android", "\n[JobSync]\nSleepBlockedJobs=0", &a0);
+        load("pc", "", &p0);
+        load("steamdeck", "", &d);
+        load("android", "\n[JobSync]\nSleepBlockedJobs=1\nSleepBlockedWake=7\n[Profiler]\nJobs=2\nJobsSeconds=235\n[ABTest]\nEnabled=1\n"
+             "Compare=blockedjobs", &a1);
+        load("pc", "\n[JobSync]\nSleepBlockedJobs=1", &p);
+        load("pc", "\n[PC]\nFastSemaphore=1\nSleepBlockedJobs=1", &p1);
+        int ok = a.sleep_blocked && !a0.sleep_blocked && !p0.sleep_blocked && !d.sleep_blocked && !a.job_profile && a1.sleep_blocked && a1.sleep_blocked_wake == 0 && a1.job_profile == 2 && a1.job_profile_sec == 235 &&
+                 a1.ab_compare == AB_BLOCKED && !p.sleep_blocked && p1.sleep_blocked && p1.fast_sem;
+        printf("  [%s] SleepBlockedJobs: on for Android (%d), off for PC (%d) and Steam Deck, with [PC] %d; Compare=blockedjobs\n",
+               ok ? "PASS" : "FAIL", a.sleep_blocked, p.sleep_blocked, p1.sleep_blocked);
+        fails += !ok;
+    }
     /* 0.53.0: the Steam Deck profile: the Android picture, the PC CPU side; [PC] opt-ins count, tablet CPU keys not */
     {
         Config a, p, d, d2;

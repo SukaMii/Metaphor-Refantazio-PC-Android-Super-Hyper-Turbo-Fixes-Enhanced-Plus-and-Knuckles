@@ -133,3 +133,29 @@ int mcpu_sem_post(void* sem, int n)
     }
     return 1;
 }
+
+/* ---------------------------------------------------------------- for jobqueue.c */
+int jobsync_try(void* sem) { return try_take((GfdSem*)sem); }
+
+int jobsync_sleep(void* sem, DWORD ms)
+{
+    GfdSem* s = (GfdSem*)sem;
+    BOOL woken = TRUE;
+    InterlockedIncrement(&s->waiters); /* full barrier, then re-check (pairs with post and give) */
+    LONG seen = s->count;
+    if (seen <= 0)
+        woken = pWait(&s->count, &seen, sizeof(LONG), ms);
+    InterlockedDecrement(&s->waiters);
+    return woken != FALSE;
+}
+
+void jobsync_give(void* sem, int n) { InterlockedAdd(&((GfdSem*)sem)->count, n); } /* full barrier */
+
+void jobsync_wake(void* sem, int n)
+{
+    for (int i = 0; i < n; i++)
+        pWakeOne((PVOID)&((GfdSem*)sem)->count);
+}
+
+LONG jobsync_count(void* sem) { return ((GfdSem*)sem)->count; }
+LONG jobsync_asleep(void* sem) { return ((GfdSem*)sem)->waiters; }
